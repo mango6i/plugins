@@ -150,7 +150,22 @@ async function downloadBuffer(url) {
 }
 
 function runDoctor(reimsBin, zipPath) {
-  const proc = spawnSync(reimsBin, ['plugin', 'doctor', '--json', zipPath], {
+  // The CLI opens the data folder before dispatching "plugin doctor". Keep
+  // both that folder and any first-run location lookup inside this build.
+  const dataRoot = fs.mkdtempSync(path.join(path.dirname(zipPath), 'doctor-'))
+  const env = {
+    REIMS_GO_DATA_ROOT: dataRoot,
+    REIMS_GO_LOCATION_FILE: path.join(dataRoot, 'location.json'),
+    TMPDIR: dataRoot, TEMP: dataRoot, TMP: dataRoot,
+  }
+  // Retain platform selection and public-key configuration, not CI secrets.
+  for (const [key, value] of Object.entries(process.env)) {
+    if (/^(PATH|PATHEXT|SYSTEMROOT|WINDIR|LANG|LC_ALL|REIMS_GO_PLATFORM|REIMS_GO_PLUGIN_EXTRA_KEYS)$/i.test(key)) {
+      env[key] = value
+    }
+  }
+  const proc = spawnSync(reimsBin, ['--data-root', dataRoot, 'plugin', 'doctor', '--json', zipPath], {
+    env,
     encoding: 'utf8',
     maxBuffer: 8 * 1024 * 1024,
     timeout: PACKAGE_IO_TIMEOUT_MS,
@@ -214,7 +229,7 @@ async function main() {
   const reportRows = []
   const errors = []
 
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'reims-plugins-build-'))
+  const tmpRoot = fs.mkdtempSync(path.resolve(os.tmpdir(), 'reims-plugins-build-'))
   try {
     for (const entry of registryDoc.plugins) {
       const label = `${entry?.id || '<missing-id>'}@${entry?.version || '<missing-version>'}`
@@ -282,6 +297,12 @@ async function main() {
               .map((f) => `[${f.check}] ${f.target ? `${f.target}: ` : ''}${f.message}`)
               .join('; ')
             throw new Error(`static security gate blocked: ${reasons}`)
+          }
+          if (report.passed !== true) {
+            throw new Error('reims-go plugin doctor did not pass the package')
+          }
+          if (report.plugin_id !== entry.id || report.version !== entry.version) {
+            throw new Error('reims-go plugin doctor identity mismatch: expected registry id and version')
           }
         }
 

@@ -42,6 +42,8 @@ function fixture(run, descriptionLength = 0) {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'market-gate-test-'))
   try {
     const archive = packageZip(descriptionLength)
+    fs.mkdirSync(path.join(cwd, 'profile'))
+    fs.writeFileSync(path.join(cwd, 'profile', 'location.json'), 'fixture profile')
     fs.writeFileSync(path.join(cwd, 'fixture.zip'), archive)
     fs.writeFileSync(path.join(cwd, 'registry.json'), JSON.stringify({
       schema: 1,
@@ -68,20 +70,48 @@ function fixture(run, descriptionLength = 0) {
     `)
     const doctor = path.join(cwd, 'doctor')
     fs.writeFileSync(doctor, `#!${process.execPath}
-      const expected = process.env.TEST_SCAN_MODE
-      console.log(JSON.stringify(expected === 'empty-report' ? {} : {
+      const fs = require('node:fs')
+      const expected = fs.readFileSync('fixture-mode', 'utf8')
+      fs.writeFileSync('doctor-call.json', JSON.stringify({
+        args: process.argv.slice(2),
+        dataRoot: process.env.REIMS_GO_DATA_ROOT,
+        rootExists: fs.statSync(process.env.REIMS_GO_DATA_ROOT).isDirectory(),
+        locationFile: process.env.REIMS_GO_LOCATION_FILE,
+        platform: process.env.REIMS_GO_PLATFORM,
+        hasToken: Boolean(process.env.GITHUB_TOKEN || process.env.GH_TOKEN),
+      }))
+      const report = {
+        plugin_id: 'example.theme',
+        version: '1.0.0',
+        passed: expected !== 'blocked',
         hard_blocked: expected === 'blocked',
         hard_findings: expected === 'blocked' ? [{ check: 'example', message: 'Test verdict' }] : [],
         tier: 'L1',
-      }))
+      }
+      if (expected === 'no-pass') delete report.passed
+      if (expected === 'not-passed') report.passed = false
+      if (expected === 'string-pass') report.passed = 'true'
+      if (expected === 'wrong-id') report.plugin_id = 'other.theme'
+      if (expected === 'wrong-version') report.version = '1.0.1'
+      if (expected === 'no-id') delete report.plugin_id
+      if (expected === 'no-version') delete report.version
+      console.log(JSON.stringify(expected === 'empty-report' ? {} : report))
       if (expected === 'failed' || expected === 'blocked') process.exitCode = 1
     `, { mode: 0o700 })
-    const invoke = (env = {}) => spawnSync(process.execPath, [
-      '--import', path.join(cwd, 'fake-fetch.mjs'), script, '--reims-bin', doctor, '--out-dir', 'dist',
-    ], {
-      cwd, encoding: 'utf8', timeout: 10_000,
-      env: { ...process.env, GITHUB_TOKEN: 'fixture-only-token', ...env },
-    })
+    const invoke = (env = {}) => {
+      fs.writeFileSync(path.join(cwd, 'fixture-mode'), env.TEST_SCAN_MODE || 'valid')
+      return spawnSync(process.execPath, [
+        '--import', path.join(cwd, 'fake-fetch.mjs'), script, '--reims-bin', doctor, '--out-dir', 'dist',
+      ], {
+        cwd, encoding: 'utf8', timeout: 10_000,
+        env: {
+          ...process.env, GITHUB_TOKEN: 'fixture-only-token', GH_TOKEN: 'fixture-only-token',
+          REIMS_GO_DATA_ROOT: path.join(cwd, 'profile'),
+          REIMS_GO_LOCATION_FILE: path.join(cwd, 'profile', 'location.json'),
+          REIMS_GO_PLATFORM: 'windows-x64', ...env,
+        },
+      })
+    }
     run({ cwd, invoke })
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true })
@@ -105,6 +135,39 @@ test('declared oversized response never produces an index', () => {
     assert.match(result.stderr, /Archive exceeds 268435456/)
     assert.equal(fs.existsSync(path.join(cwd, 'dist/index.json')), false)
   })
+})
+
+test('doctor uses a disposable data root, never the configured profile or credentials', () => {
+  for (const mode of ['valid', 'blocked']) {
+    fixture(({ cwd, invoke }) => {
+      const result = invoke({ TEST_SCAN_MODE: mode })
+      assert.equal(result.status, mode === 'valid' ? 0 : 1, result.stderr)
+      const call = JSON.parse(fs.readFileSync(path.join(cwd, 'doctor-call.json'), 'utf8'))
+      const zip = call.args.at(-1)
+      assert.deepEqual(call.args, ['--data-root', call.dataRoot, 'plugin', 'doctor', '--json', zip])
+      assert.equal(call.rootExists, true)
+      assert.equal(path.dirname(call.dataRoot), path.dirname(zip))
+      assert.notEqual(call.dataRoot, path.join(cwd, 'profile'))
+      assert.equal(call.locationFile, path.join(call.dataRoot, 'location.json'))
+      assert.equal(call.platform, 'windows-x64')
+      assert.equal(call.hasToken, false)
+      assert.equal(fs.existsSync(call.dataRoot), false)
+      assert.equal(fs.readFileSync(path.join(cwd, 'profile', 'location.json'), 'utf8'), 'fixture profile')
+    })
+  }
+})
+
+test('doctor must explicitly pass the exact plugin and version before indexing', () => {
+  for (const mode of ['no-pass', 'not-passed', 'string-pass', 'wrong-id', 'wrong-version', 'no-id', 'no-version']) {
+    fixture(({ cwd, invoke }) => {
+      const result = invoke({ TEST_SCAN_MODE: mode })
+      assert.equal(result.status, 1, mode)
+      assert.match(result.stderr, /doctor did not pass|doctor identity mismatch/)
+      for (const file of ['index.json', 'changes.json']) {
+        assert.equal(fs.existsSync(path.join(cwd, 'dist', file)), false, mode)
+      }
+    })
+  }
 })
 
 test('missing, failed and hard-blocked doctor verdicts prevent publication', () => {
