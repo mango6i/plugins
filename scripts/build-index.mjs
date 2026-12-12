@@ -20,6 +20,8 @@ const ALLOWED_CHANNELS = new Set(['stable', 'alpha'])
 const ALLOWED_TRUST = new Set(['official', 'verified', 'community'])
 const ALLOWED_KINDS = new Set(['theme', 'locale', 'driver', 'tool', 'template', 'runtime'])
 const MAX_ZIP_BYTES = 256 * 1024 * 1024 // 256 MiB
+const PACKAGE_IO_TIMEOUT_MS = 120_000
+const MAX_MANIFEST_BYTES = 1024 * 1024
 
 function parseArgs(argv) {
   const opts = {
@@ -78,42 +80,62 @@ function readFileFromZipBuffer(buf, targetName) {
   let cdOffset = buf.readUInt32LE(eocdOffset + 16)
 
   for (let i = 0; i < totalEntries; i++) {
-    if (buf.readUInt32LE(cdOffset) !== 0x02014b50) {
+    if (cdOffset + 46 > eocdOffset || buf.readUInt32LE(cdOffset) !== 0x02014b50) {
       throw new Error('Invalid ZIP central directory header')
     }
     const method = buf.readUInt16LE(cdOffset + 10)
     const compSize = buf.readUInt32LE(cdOffset + 20)
+    const rawSize = buf.readUInt32LE(cdOffset + 24)
     const nameLen = buf.readUInt16LE(cdOffset + 28)
     const extraLen = buf.readUInt16LE(cdOffset + 30)
     const commentLen = buf.readUInt16LE(cdOffset + 32)
     const localHeaderOffset = buf.readUInt32LE(cdOffset + 42)
+    const nextOffset = cdOffset + 46 + nameLen + extraLen + commentLen
+    if (nextOffset > eocdOffset) throw new Error('Invalid ZIP central directory size')
     const name = buf.subarray(cdOffset + 46, cdOffset + 46 + nameLen).toString('utf8')
 
     if (name === targetName || name === `./${targetName}`) {
-      if (buf.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
+      if (rawSize > MAX_MANIFEST_BYTES) {
+        throw new Error(`${targetName} exceeds ${MAX_MANIFEST_BYTES} byte limit`)
+      }
+      if (localHeaderOffset + 30 > buf.length || buf.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
         throw new Error('Invalid ZIP local file header')
       }
       const lNameLen = buf.readUInt16LE(localHeaderOffset + 26)
       const lExtraLen = buf.readUInt16LE(localHeaderOffset + 28)
       const dataStart = localHeaderOffset + 30 + lNameLen + lExtraLen
+      if (dataStart + compSize > buf.length) throw new Error(`Truncated ZIP entry: ${targetName}`)
       const compData = buf.subarray(dataStart, dataStart + compSize)
-      if (method === 0) return compData
-      if (method === 8) return zlib.inflateRawSync(compData)
-      throw new Error(`Unsupported ZIP compression method ${method} for ${targetName}`)
+      if (method !== 0 && method !== 8) {
+        throw new Error(`Unsupported ZIP compression method ${method} for ${targetName}`)
+      }
+      const data = method === 0 ? compData : zlib.inflateRawSync(compData, { maxOutputLength: MAX_MANIFEST_BYTES })
+      if (data.length !== rawSize) throw new Error(`Invalid ZIP entry size: ${targetName}`)
+      return data
     }
-    cdOffset += 46 + nameLen + extraLen + commentLen
+    cdOffset = nextOffset
   }
   throw new Error(`ZIP archive is missing ${targetName}`)
 }
 
 async function downloadBuffer(url) {
-  const headers = { 'User-Agent': 'reims-go-plugins-ci' }
-  if (process.env.GITHUB_TOKEN && url.includes('github.com')) {
-    headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`
-  }
-  const resp = await fetch(url, { headers, redirect: 'follow' })
+  // Registry packages are public. Keep the workflow credential for GitHub
+  // write operations only; third-party archive downloads do not need it.
+  const resp = await fetch(url, {
+    headers: { 'User-Agent': 'reims-go-plugins-ci' },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(PACKAGE_IO_TIMEOUT_MS),
+  })
   if (!resp.ok) {
     throw new Error(`HTTP ${resp.status} downloading ${url}`)
+  }
+  const contentLength = Number(resp.headers.get('content-length'))
+  if (contentLength > MAX_ZIP_BYTES) {
+    await resp.body?.cancel()
+    throw new Error(`Archive exceeds ${MAX_ZIP_BYTES} byte limit`)
+  }
+  if (!resp.body) {
+    throw new Error(`Empty response body downloading ${url}`)
   }
   const chunks = []
   let total = 0
@@ -131,6 +153,7 @@ function runDoctor(reimsBin, zipPath) {
   const proc = spawnSync(reimsBin, ['plugin', 'doctor', '--json', zipPath], {
     encoding: 'utf8',
     maxBuffer: 8 * 1024 * 1024,
+    timeout: PACKAGE_IO_TIMEOUT_MS,
   })
   if (proc.error) {
     throw new Error(`Failed to execute ${reimsBin}: ${proc.error.message}`)
@@ -140,7 +163,13 @@ function runDoctor(reimsBin, zipPath) {
     throw new Error(`reims-go plugin doctor produced empty output (exit=${proc.status}): ${proc.stderr}`)
   }
   const report = JSON.parse(raw)
-  return { exitCode: proc.status, report }
+  if (typeof report?.hard_blocked !== 'boolean') {
+    throw new Error('reims-go plugin doctor did not report a validation verdict')
+  }
+  if (proc.status !== 0 && !report.hard_blocked) {
+    throw new Error(`reims-go plugin doctor failed (exit=${proc.status}, signal=${proc.signal || 'none'})`)
+  }
+  return report
 }
 
 function validateWithdrawn(withdrawnDoc) {
@@ -223,8 +252,8 @@ async function main() {
           downloadURL = `https://github.com/${entry.repo}/releases/download/${tag}/${entry.asset}`
         }
         const parsedURL = new URL(downloadURL)
-        if (parsedURL.protocol !== 'https:') {
-          throw new Error(`download_url must use https:// (got ${downloadURL})`)
+        if (parsedURL.protocol !== 'https:' || parsedURL.username || parsedURL.password) {
+          throw new Error('download_url must use https:// without embedded credentials')
         }
 
         const buf = await downloadBuffer(downloadURL)
@@ -244,9 +273,9 @@ async function main() {
 
         let scanReport = null
         if (opts.reimsBin) {
-          const zipPath = path.join(tmpRoot, `${entry.id}-${entry.version}.zip`)
+          const zipPath = path.join(tmpRoot, 'package.zip')
           fs.writeFileSync(zipPath, buf)
-          const { report } = runDoctor(opts.reimsBin, zipPath)
+          const report = runDoctor(opts.reimsBin, zipPath)
           scanReport = report
           if (report.hard_blocked) {
             const reasons = (report.hard_findings || [])

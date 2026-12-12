@@ -24,11 +24,16 @@ jobs:
     steps:
       - name: Checkout plugins repo
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+
+      - name: Test plugin market validator
+        run: node --test scripts/build-index.test.mjs
 
       - name: Check if registry has active plugins
         id: reg
@@ -64,11 +69,11 @@ jobs:
 
       - name: Build dist/index.json
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REIMS_GO_PLATFORM: windows-x64
         run: |
           extra=""
-          if [ -x "./reims-go-cli" ]; then
+          if [ "${{ steps.reg.outputs.count }}" != "0" ]; then
+            test -x ./reims-go-cli || { echo "Required Reims-Go validator is missing"; exit 1; }
             extra="--reims-bin ./reims-go-cli"
           fi
           node scripts/build-index.mjs $extra --out-dir dist

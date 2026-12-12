@@ -3,6 +3,7 @@ name: PR Plugin Gate
 on:
   pull_request:
     paths:
+      - '.github/workflows/pr-check.yml'
       - 'registry.json'
       - 'withdrawn.json'
       - 'scripts/**'
@@ -18,11 +19,16 @@ jobs:
     steps:
       - name: Checkout plugins repo
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+
+      - name: Test plugin market validator
+        run: node --test scripts/build-index.test.mjs
 
       - name: Check if registry has active plugins
         id: reg
@@ -59,17 +65,21 @@ jobs:
       - name: Validate registry & run static security gate
         id: gate
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REIMS_GO_PLATFORM: windows-x64
         run: |
           extra=""
-          if [ -x "./reims-go-cli" ]; then
+          if [ "${{ steps.reg.outputs.count }}" != "0" ]; then
+            test -x ./reims-go-cli || { echo "Required Reims-Go validator is missing"; exit 1; }
             extra="--reims-bin ./reims-go-cli"
           fi
           node scripts/build-index.mjs --check $extra --report pr-report.md
 
-      - name: Post gate report comment on PR
+      - name: Keep gate report in the job summary
         if: always() && hashFiles('pr-report.md') != ''
+        run: cat pr-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post gate report comment on PR
+        if: always() && hashFiles('pr-report.md') != '' && github.event.pull_request.head.repo.full_name == github.repository
         uses: actions/github-script@v7
         with:
           script: |
