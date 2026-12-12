@@ -25,7 +25,7 @@ reims-go plugin pack ./my-plugin
 主题插件可在校验和打包时附加 `--contract ui-contract.json`（取自主仓库 [`frontend/ui-contract.json`](https://github.com/Nwflower/Reims-Go/blob/main/frontend/ui-contract.json)），提前核对公开部件类名（`rg-p-*`）与设计令牌。命令会输出生成的 `<id>-<version>.zip` 路径及其 **64 位 SHA-256 哈希**。
 
 打包前确认以下清单与归档约定（完整架构与契约见 [`Reims-Go/docs/plugin-architecture.md`](https://github.com/Nwflower/Reims-Go/blob/main/docs/plugin-architecture.md)）：
-- **`version`**：须为合法语义化版本且不含首尾空白；市场 CI 校验单个压缩包不超过 256 MiB。
+- **`version`**：须为合法语义化版本且不含首尾空白；市场 CI 校验单个压缩包不超过 256 MiB，压缩包内 `plugin.json` 解压后不超过 1 MiB。
 - **`platforms`**：客户端与市场统一支持 `any`、`*`、`windows-x64`、`windows/amd64`（不区分大小写；纯主题与语言包建议写 `["any"]` 或省略）。
 - **`engines`**：按需声明 `pluginApi`、`uiApi`、`bridgeApi` 与 `reims-go` 范围，市场预检与本地安装执行同一套校验。
 - **`SHA256SUMS`**：统一使用正斜杠相对路径，支持含空格的资源文件名，禁止重复条目与反斜杠（优先由 `reims-go plugin pack` 自动生成）。
@@ -33,7 +33,7 @@ reims-go plugin pack ./my-plugin
 
 ### 2. 发布 GitHub Release
 
-在你的开源插件仓库打 tag（例如 `v1.0.0`）并上传该 `.zip` 压缩包作为 Release 资产。
+在你的开源插件仓库打 tag（例如 `v1.0.0`）并上传该 `.zip` 压缩包作为 Release 资产。下载链接必须可公开访问，市场验证不会向插件下载站点发送 CI 凭据。
 
 ### 3. 向本仓库提 PR 登记到 `registry.json`
 
